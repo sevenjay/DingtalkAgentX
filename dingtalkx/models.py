@@ -5,6 +5,12 @@ import time
 import msgpack
 
 
+def _s(v):
+    if isinstance(v, (bytes, bytearray)):
+        return v.decode('utf-8', 'replace')
+    return v if isinstance(v, str) else ''
+
+
 class AuthCredentials:
     """凭证包 (msgpack map 字段 id -> 含义)."""
     FIELDS = {
