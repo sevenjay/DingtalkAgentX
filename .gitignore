@@ -28,6 +28,7 @@ avatars/
 *.swp
 Thumbs.db
 .DS_Store
+.agents/
 
 # 本地调试产物 (日志/临时文件)
 *.log

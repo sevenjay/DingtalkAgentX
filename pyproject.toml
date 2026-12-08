@@ -1,0 +1,22 @@
+[project]
+name = "dingtalkagentx"
+version = "0.1.0"
+description = ""
+authors = [
+    {name = "jay",email = "jay@noreply.com"}
+]
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "msgpack (>=1.0)",
+    "cryptography (>=42.0)",
+    "pynacl (>=1.5)",
+    "qrcode[pil] (>=7.4)",
+    "aiohttp (>=3.9)",
+    "requests (>=2.31)"
+]
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
