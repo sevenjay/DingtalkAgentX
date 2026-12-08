@@ -111,7 +111,7 @@ python ding.py messages <chat_id> [--limit <N>] [--account <ID>]
 
 ### `ding.py send`：發送文字訊息
 
-使用多帳號目錄中的憑證建立暫時性 `DingListener` 長連線（`agent=False`），向指定會話發送純文字訊息後關閉連線。
+使用多帳號目錄中的憑證與已記錄的客戶端版本 (`edition`) 建立暫時性 `DingListener` 長連線（`agent=False`），向指定會話發送純文字訊息後關閉連線。
 
 ```bash
 python ding.py send <chat_id> <訊息文字...> [--account <ID>]
@@ -138,10 +138,10 @@ python ding.py account [--account <ID>]
 基本呼叫語法：
 
 ```bash
-python cli.py <子指令> [參數]
+python cli.py [--edition cn|global] <子指令> [參數]
 ```
 
-無參數執行時會顯示使用說明與目前已登記的 RPC 總數（124 個）。
+無參數執行時會顯示使用說明與目前已登記的 RPC 總數（124 個）。`--edition`（可置於子指令前或後）用於指定中國版 (`cn`) 或 DingTalk 國際版 (`global`) 連線設定；未指定時依 `DINGTALKX_EDITION` 環境變數或預設 `cn` 運作。
 
 ### `cli.py qr`：終端機掃碼登入
 
@@ -204,3 +204,6 @@ python cli.py api <uri> [body_text]
 | `DINGTALKX_AGENT` | `agent.py` 自動注入（值為 `"1"`） | 通知 `ding.py` 目前為 Agent 子行程呼叫，使 `ding task add` 將 `created_by` 設為 `"agent"`。 |
 | `DINGTALKX_ACCOUNT` | `agent.py` 自動注入（或使用者手動設定） | `ding.py` 未傳入 `--account` 時的預設帳號 UID。 |
 | `DINGTALKX_CHAT_ID` | `agent.py` 自動注入（或使用者手動設定） | `ding.py task add` 未傳入 `--chat` 時的預設目標會話 ID。 |
+| `DINGTALKX_EDITION` | `web.py` / `cli.py` 的 `--edition` 或手動設定 | 預設客戶端版本：`cn`（中國版）或 `global`（DingTalk 國際版，自動套用 SG 節點、`SGUNIT` 與海外 UA）。Web 控制台新增或已標記版本之帳號優先以帳號自身 `edition` 為準。 |
+| `DINGTALKX_LOG_LEVEL` | 使用者手動設定（預設 `INFO`） | 設定 Web 控制台記錄檔 (`~/.dingtalkx/console.log`) 與終端機輸出的日誌等級（例如 `DEBUG`）。 |
+| `DINGTALKX_LWS_REGION` | `web.py` 的 `--region` 或手動設定 | 覆寫 LWS 區域節點（`auto`、`dns`、`sg`、`us`、`cn`）；除錯用途亦可搭配 `DINGTALKX_LWS_HOST`、`DINGTALKX_LWS_DIRECT_IP`、`DINGTALKX_CLIENT_GLO_UNIT`、`DINGTALKX_TZ`、`DINGTALKX_UA` 覆寫個別參數。 |

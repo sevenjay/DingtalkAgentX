@@ -7,8 +7,8 @@
 開始安裝前，確認本機環境符合以下條件：
 
 - **Python 版本**：已安裝 Python 3.9 或以上版本，且可使用 `pip` 工具。
-- **網路連線**：本機可對外連線至 TCP 連接埠 `443`（連線釘釘 LWS 伺服器 `lws-desktop.dingtalk.com` 或預設直連位址 `59.82.29.130`，以及 CSpace 頭像下載網域 `space.dingtalk.com`、`im.dingtalk.com`）。
-- **釘釘手機端**：已安裝並登入釘釘 App，用於掃描登入 QR Code。
+- **網路連線**：本機可對外連線至 TCP 連接埠 `443`（中國版連線 `lws-desktop.dingtalk.com` 或預設直連位址 `59.82.29.130`，DingTalk 國際版連線 `lws-sg.dingtalk.com`；頭像下載使用 `space.dingtalk.com`、`im.dingtalk.com`）。
+- **釘釘手機端**：已安裝並登入對應版本的釘釘 App，用於掃描登入 QR Code（`+86` 手機號碼帳號使用中國版釘釘；非 `+86` 手機號碼或電子郵件帳號須使用 DingTalk 國際版）。
 - **本機 Coding Agent（選用）**：
   - 若要使用 Claude Code 後端，本機環境變數 `PATH` 中須具備可執行的 `claude` 命令，且已完成 `claude` 工具自身的驗證設定。
   - 若要使用 Codex 後端，本機環境變數 `PATH` 中須具備可執行的 `codex` 命令，且已完成 `codex` 工具自身的驗證設定。
@@ -65,10 +65,13 @@
 
 ```bash
 python -m dingtalkx.web --port 8770
+# 若主要使用非 +86 手機號碼或電子郵件帳號，可將預設版本設為國際版：
+python -m dingtalkx.web --port 8770 --edition global
 ```
 
 - `--port` 參數為選填，預設值為 `8770`。若連接埠已被其他程式佔用，改用其他可用連接埠（例如 `--port 8780`）。
-- 系統啟動後會在終端機輸出 `DingAgentX console: http://127.0.0.1:8770`，並自動啟動已勾選 `autostart` 的既有帳號。
+- `--edition` 參數為選填，可選 `cn`（中國版，預設）或 `global`（DingTalk 國際版，自動套用新加坡節點 `lws-sg.dingtalk.com`、`client-glo-unit: SGUNIT` 與海外版 UA）。未指定時仍可於 Web 掃碼介面即時切換版本。
+- 系統啟動後會在終端機輸出控制台網址、目前版本設定與記錄檔路徑 `~/.dingtalkx/console.log`，並自動啟動已勾選 `autostart` 的既有帳號。
 
 **預期結果**：在瀏覽器開啟 `http://127.0.0.1:8770` 可載入控制台首頁。若瀏覽器無法連線，確認終端機程序是否仍在執行以及命令指定的連接埠號碼是否一致。
 
@@ -77,13 +80,14 @@ python -m dingtalkx.web --port 8770
 完成 Web 控制台啟動後，依以下步驟以掃碼方式登入帳號：
 
 1. 在控制台介面進入「全部账号」頁面（`#/accounts`），選擇「添加账号」（若尚無任何帳號，入口頁會直接顯示掃碼區塊）。
+   - 在掃碼面板上方依帳號歸屬選擇「中国版」或「国际版 (DingTalk)」。切換版本時系統會取消舊流程並重新產生對應機房的 QR Code。
    - 系統隨後呼叫 `POST /api/accounts/add` 建立隨機 32 字元十六進位裝置識別碼 (`did`) ，建立 LWS 連線並產生登入 QR Code。
-2. 開啟手機釘釘 App，使用「掃一掃」功能掃描畫面中的 QR Code。
+2. 開啟對應版本的手機釘釘或 DingTalk App，使用「掃一掃」功能掃描畫面中的 QR Code。
    - 手機掃描後，控制台狀態會變為已掃碼，並提示在手機上確認。
-3. 在手機釘釘 App 中確認登入。
-   - Web 控制台每 8 秒向伺服器輪詢登入結果（最多持續 12 分鐘）。確認成功後，系統將登入憑證寫入 `~/.dingtalkx/accounts/<uid>/creds.msgpack` 與 `meta.json`，並自動跳轉至帳號「概览」頁。
+3. 在手機端確認登入。
+   - Web 控制台會監聽伺服器推送的 `lwpqr` `login` 確認事件（最長等待 300 秒），收到後立即呼叫 `qrcodeLoginForLwp` 換取憑證。確認成功後，系統將憑證與所屬版本 (`edition`) 寫入 `~/.dingtalkx/accounts/<uid>/creds.msgpack` 與 `meta.json`，並自動跳轉至帳號「概览」頁。
 4. 在帳號「概览」頁選擇「启动」，啟動帳號監聽器 (`DingListener`) 。
-   - 系統隨後執行 `/reg` 工作階段註冊、同步帳號資料（姓名、頭像、組織資訊）、發送同步初始化請求 (`getState`、`ackDiff`) ，並開始每 42 秒發送心跳封包。
+   - 系統會自動依據 `meta.json` 記錄的 `edition` 連線至對應區域節點，依序執行 `/reg` 工作階段註冊、同步帳號資料（姓名、頭像、組織資訊）、發送同步初始化請求 (`getState`、`ackDiff`) ，並開始每 42 秒發送心跳封包。
 
 **預期結果**：帳號狀態徽章顯示為「运行中」（綠色狀態點），且「日志」分頁記錄 `连接成功 ... /reg 200`。若狀態停留於「重连中」或出現錯誤橫幅，參閱 [安全模型、風險限制與疑難排解](security-and-troubleshooting.md) 檢查憑證與網路連線。
 

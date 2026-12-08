@@ -140,7 +140,10 @@ sequenceDiagram
 
 ## LWS 加密傳輸層設計
 
-`dingtalkx/lwp/crypto.py` 與 `dingtalkx/lwp/client.py` 實作釘釘桌面用戶端的 LWS (Long-lived WebSocket-like Stream) 加密傳輸層，連線目標預設為 `lws-desktop.dingtalk.com:443`（當主機為預設域名時，程式碼預設改採直連 IP `59.82.29.130` 繞過 DNS 解析）。
+`dingtalkx/lwp/crypto.py` 與 `dingtalkx/lwp/client.py` 實作釘釘桌面用戶端的 LWS (Long-lived WebSocket-like Stream) 加密傳輸層。每個 `LwpClient` 實例可獨立指定客戶端版本 (`edition`) 以選擇連線節點（皆強制採用 IPv4 以避免雙棧網路誤連）：
+
+- **`cn`（中國版，預設）**：連線 `lws-desktop.dingtalk.com:443`，預設直連杭州機房 (`HZ`) IP `59.82.29.130`。
+- **`global`（DingTalk 國際版）**：透過 DNS 連線新加坡國際節點 `lws-sg.dingtalk.com:443`（機房 `SGUNIT`）。亦支援透過 `--region us` 切換至美國節點 `lws-us.dingtalk.com:443`。
 
 ### 握手與密鑰協商
 
@@ -181,7 +184,7 @@ LWP 訊框在 LWS 記錄解密後的明文層運作，格式類似精簡版 HTTP
 依 `dingtalkx/lwp/wire.py` 與 `dingtalkx/consts.py` 的實作，釘釘伺服器對訊框格式有嚴格檢核：
 
 1. **固定標頭順序與設定檔 (Header Profile)**：不可使用任意順序的字典傳送標頭，必須依連線階段套用預定義設定檔：
-   - **登入階段 (`header_mode = "login"`)**：使用 `reg_init_short`（`/reg/init`）、`login`（QR Code 相關 RPC）、`hb_cold`（冷心跳與登入階段推送 ACK），所有請求均必須攜帶 32 字元十六進位 `did` 與正確的 `cache-header`、`ua`（須含 Gaea 版本段）。
+   - **登入階段 (`header_mode = "login"`)**：使用 `reg_init_short`（`/reg/init`）、`login`（QR Code 相關 RPC）、`hb_cold`（冷心跳與登入階段推送 ACK），所有請求均必須攜帶 32 字元十六進位 `did` 與正確的 `cache-header`、`ua`（須含 Gaea 版本段）。國際版 (`edition = "global"`) 另會於標頭按字母序注入 `client-glo-unit: SGUNIT`（並同步納入 `cache-header`），以及在 `ua` 的 `Architecture/x86_64` 後附加 `2ndType/overseas pt/global`（語系 `en_US`、時區 `Asia/Singapore`）。
    - **註冊階段 (`/reg`)**：使用 `reg_small`（或 `reg_corp`、`reg_sub`），帶入 `token: oauth_k1:...` 與 `reg_frame_template.bin` 的主體。
    - **工作階段 (`header_mode = "session"`)**：一般業務 RPC 僅需 `warm` 設定檔（`dt: p` 與非空主體時的 `len`）；心跳 `/!` 使用空標頭的 `hb_bare`；收到伺服器 `/s/` 推送時須回覆 20 位元組裸 ACK (`200\nmid:<mid>\n\n`) 。
 2. **主體長度校驗**：非空主體時必須攜帶與實際位元組數完全相符的 `len` 標頭；主體為空時不附帶 `len`。
@@ -191,16 +194,16 @@ LWP 訊框在 LWS 記錄解密後的明文層運作，格式類似精簡版 HTTP
 
 ## QR Code 登入與工作階段建立
 
-Web 控制台 (`web.py` 的 `LoginFlow`) 與底層 CLI (`cli.py` 與 `auth.py` 的 `QrLoginFlow`) 共用相同的 LWP 登入 RPC，差別僅在於等待手機確認的方式：
+Web 控制台 (`web.py` 的 `LoginFlow`) 與底層 CLI (`cli.py` 與 `auth.py` 的 `QrLoginFlow`) 共用相同的 LWP 登入 RPC 與推送事件驅動確認流程：
 
-1. 建立 `LwpClient` 連線並完成 LWS 握手（Web 控制台每次產生隨機 32 位元十六進位 `did`；`cli.py` 使用 `consts.DID` 固定預設雜湊值）。
+1. 依目標版本 (`cn` 或 `global`) 建立 `LwpClient(edition=...)` 並完成 LWS 握手（Web 控制台每次產生隨機 32 位元十六進位 `did`；`cli.py` 使用 `consts.DID` 固定預設雜湊值）。
 2. 送出 `/reg/init` (`reg_init_short`) 與 `/r/Adaptor/QrcodeI/generateForLwpQrV2` (`login`) ，帶入隨機產生的 `DEVICE_TICKET`（`str16` 編碼）。
-3. 解析伺服器回傳的 `lwpqr_` 權杖，組合成 QR Code URL：`http://qr.dingtalk.com/action/login?code=<lwpqr_token>`。
-4. 等待使用者透過手機釘釘 App 掃碼並確認：
+3. 解析伺服器回傳的 `lwpqr_` 權杖（中國版為 `lwpqr_<uuid>`；國際版為 `lwpqr_v1_U0dVTklU:<uuid>`），組合成 QR Code URL：`http://qr.dingtalk.com/action/login?code=<lwpqr_token>`。
+4. 等待使用者透過手機端掃碼並確認：
    - **`cli.py`**：透過 `wait_push_event` 依序等待 `/s/` 推送中的 `lwpqr` `scan` 與 `login` 事件（各 180 秒逾時），收到後呼叫 `/r/Adaptor/QrcodeI/qrcodeLoginForLwp` 取得憑證。
-   - **Web 控制台**：監聽 `scan` 推送更新畫面為已掃碼，同時每 8 秒主動輪詢一次 `/r/Adaptor/QrcodeI/qrcodeLoginForLwp`（最多 90 次，總計約 12 分鐘），直到回應狀態為 `200` 且主體長度大於 1000 位元組。
-5. 解碼回傳的 MessagePack 憑證為 `AuthCredentials`（包含 `uid`、`nick`、`access_token`、`access_token2`、`expired_time` 等欄位）並儲存至磁碟。
-6. 後續啟動監聽時，以 `oauth_k1:` 開頭的 `access_token` 搭配 `reg_frame_template.bin` 主體送出 `/reg` (`reg_small`) ，收到 `200` 後即完成工作階段綁定。
+   - **Web 控制台**：監聽 `/s/` 推送（中國版或國際版 `/s/qrcode_scaned`），收到 `scan` 更新畫面為已掃碼；等待收到 `login` 確認推送（最長 300 秒，亦偵測 `cancel`/`refuse` 與長連線中斷）後才呼叫一次 `/r/Adaptor/QrcodeI/qrcodeLoginForLwp`，避免提前消耗一次性權杖。若伺服器回傳非憑證提示（如欄位 `25` 跨區提示或狀態 `400` 業務錯誤），由 `auth.parse_login_error()` 解析並直接顯示錯誤碼與說明。
+5. 解碼回傳的 MessagePack 憑證為 `AuthCredentials`（包含 `uid`、`nick`、`access_token`、`access_token2`、`expired_time` 等欄位），連同 `edition` 一併儲存至磁碟。
+6. 後續啟動監聽時，依帳號記錄的 `edition` 建立連線，以 `oauth_k1:` 開頭的 `access_token` 搭配 `reg_frame_template.bin` 主體送出 `/reg` (`reg_small`) ，收到 `200` 後即完成工作階段綁定。
 
 ## 本機資料儲存結構
 
@@ -208,13 +211,14 @@ Web 控制台 (`web.py` 的 `LoginFlow`) 與底層 CLI (`cli.py` 與 `auth.py` �
 
 ```text
 ~/.dingtalkx/
+├── console.log                       # Web 控制台與底層 LWP 運作記錄檔（受 DINGTALKX_LOG_LEVEL 控制）
 ├── messages.jsonl                    # 所有帳號共用的收發訊息流水記錄（每行一筆 JSON，含 account 欄位）
 ├── credentials.json                  # [僅 cli.py] 單帳號掃碼登入憑證摘要
 ├── login.msgpack                     # [僅 cli.py] 單帳號原始 MessagePack 憑證
 ├── listener_state.json               # [預設後備] 未指定 state_file 時的自動回覆規則檔
 └── accounts/
     └── <uid>/                        # Web 控制台與 ding.py 使用的多帳號獨立目錄（4-20 位純數字 UID）
-        ├── meta.json                 # 帳號基本資訊（id, uid, nick, did, token, token_expired, profile, memory_review_last）
+        ├── meta.json                 # 帳號基本資訊（id, uid, nick, did, edition, token, token_expired, profile, memory_review_last）
         ├── creds.msgpack             # 伺服器回傳的原始登入憑證二進位檔
         ├── settings.json             # 帳號設定（autostart, agent_backend, triggers, rules 等）
         ├── rules.json                # 監聽器自動回覆規則儲存檔（DingListener.set_rules 寫入）

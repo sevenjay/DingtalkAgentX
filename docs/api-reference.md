@@ -1,6 +1,6 @@
 # Web 控制台 API 與程式介面參考
 
-本文件記錄 DingtalkAgentX Web 控制台 (`dingtalkx/web.py`) 提供的 35 個本機 HTTP REST API 端點，以及供 Python 開發者直接呼叫的 `DingTalkApi` (`dingtalkx/api.py`) 介面總覽。本文件適用於進行前端整合、外部自動化串接或協定擴充的開發者。
+本文件記錄 DingtalkAgentX Web 控制台 (`dingtalkx/web.py`) 提供的 36 個本機 HTTP REST API 端點，以及供 Python 開發者直接呼叫的 `DingTalkApi` (`dingtalkx/api.py`) 介面總覽。本文件適用於進行前端整合、外部自動化串接或協定擴充的開發者。
 
 ## 基本連線與回應約定
 
@@ -16,8 +16,8 @@
 | HTTP 狀態碼 | 語義說明 | 常見觸發情境與復原方式 |
 | --- | --- | --- |
 | `200` | 請求成功 | 操作已完成並回傳結果。注意部分伺服器即時查詢端點（如 `history`、`members`、`info`）在帳號未運行時仍回傳 HTTP `200`，並於回應主體包含 `"error": "listener not running"`。 |
-| `400` | 請求參數有誤 | 長期記憶內容為空、重複、編號無效或超出 2000 字上限，或任務編號 `tid` 非整數。依錯誤訊息修正輸入後重試。 |
-| `404` | 找不到對應資料 | 頭像快取與遠端皆無法取得，或 `PUT /api/accounts/{id}/chats/{chat}/agent` 指定的帳號不存在。確認帳號 UID 或使用者 UID 是否正確。 |
+| `400` | 請求參數有誤 | 不支援的 `edition` 值、長期記憶內容為空、重複、編號無效或超出 2000 字上限，或任務編號 `tid` 非整數。依錯誤訊息修正輸入後重試。 |
+| `404` | 找不到對應資料 | 頭像快取與遠端皆無法取得、查詢不存在的登入 `pending_*` 鍵值，或 `PUT /api/accounts/{id}/edition` / `PUT /api/accounts/{id}/chats/{chat}/agent` 指定的帳號不存在。確認帳號 UID 或鍵值是否正確。 |
 | `409` | 狀態衝突 | 執行需在線的操作（傳送訊息、刷新資料、記憶回顧）時帳號監聽器未處於運行中，或記憶回顧未滿足前置條件（未開啟記憶、未設 Agent 後端或 Agent 回傳空結果）。先啟動帳號並補齊設定後再重試。 |
 | `500` | 伺服器內部錯誤 | 現行實作未註冊全域錯誤中介層，除顯式捕捉 `NotFound` 的端點外，傳入不存在的帳號 UID 或已失效的登入 `pending_` 鍵值會拋出未攔截例外。先透過 `GET /api/accounts` 確認有效帳號清單。 |
 
@@ -44,7 +44,7 @@
 
 ### `GET /api/meta`
 
-取得控制台系統資訊、支援的 Agent 後端安裝狀態與伺服器時間。
+取得控制台系統資訊、預設客戶端版本與可用版本清單、支援的 Agent 後端安裝狀態與伺服器時間。
 
 - **回應範例** (`200`)：
 
@@ -53,6 +53,11 @@
     "name": "DingAgentX",
     "version": "0.2.0",
     "platform": "dingtalk",
+    "default_edition": "cn",
+    "editions": [
+      {"id": "cn", "label": "钉钉（中国版）", "short_label": "中国版", "region": "cn"},
+      {"id": "global", "label": "DingTalk（国际版）", "short_label": "国际版", "region": "sg"}
+    ],
     "backends": [
       {"id": "claude", "label": "Claude Code", "installed": true},
       {"id": "codex", "label": "Codex", "installed": false},
@@ -75,11 +80,12 @@
 
 | 方法 | 路徑 | 說明與請求/回應要點 |
 | --- | --- | --- |
-| `GET` | `/api/accounts` | 列出所有已登入帳號摘要陣列。每項包含 `id`、`name`、`state`、`error`、`company`、`avatar`、`backend`、`memory`、`queue` (`{busy, queued}`) 、`created`。 |
-| `POST` | `/api/accounts/add` | 發起新的掃碼登入流程。無須請求主體；回傳 `{"account_id": "pending_<epoch_ms>", "state": "pending"}`。 |
-| `GET` | `/api/accounts/{id}/login/status` | 查詢掃碼登入進度。`{id}` 為 `pending_*` 鍵值；回傳 `{"account_id": "<成功後為uid>", "state": "...", "message": "...", "qr": "data:image/png;base64,..."}`。狀態為 `success` 時系統會自動清除記憶體中的暫存流程。 |
+| `GET` | `/api/accounts` | 列出所有已登入帳號摘要陣列。每項包含 `id`、`name`、`edition` (`"cn"\|"global"`) 、`edition_saved` (`boolean`) 、`state`、`error`、`company`、`avatar`、`backend`、`memory`、`queue` (`{busy, queued}`) 、`created`。 |
+| `POST` | `/api/accounts/add` | 發起新的掃碼登入流程。可選傳入 JSON 主體 `{"edition": "cn"\|"global"}` 或查詢參數 `?edition=...`（省略時沿用 `default_edition`）；回傳 `{"account_id": "pending_<epoch_ms>", "state": "pending", "edition": "..."}`。傳入非法 `edition` 回傳 `400`。 |
+| `GET` | `/api/accounts/{id}/login/status` | 查詢掃碼登入進度。`{id}` 為 `pending_*` 鍵值；回傳 `{"account_id": "<成功後為uid>", "state": "...", "message": "...", "qr": "data:image/png;base64,...", "edition": "..."}`。鍵值不存在回傳 `404`；狀態為 `success` 時系統會自動清除記憶體中的暫存流程。 |
 | `DELETE` | `/api/accounts/{id}/login` | 取消進行中的掃碼流程並關閉其連線。回傳 `{"ok": true}`。 |
-| `GET` | `/api/accounts/{id}` | 取得單一帳號完整詳情，包含 `id`、`name`、`uid`、`nick`、`did`、`avatar`、`company`、`mobile`、`token_expired`、`state`、`error`、`queue` 與 `settings`。 |
+| `GET` | `/api/accounts/{id}` | 取得單一帳號完整詳情，包含 `id`、`name`、`uid`、`nick`、`did`、`edition`、`edition_saved`、`avatar`、`company`、`mobile`、`token_expired`、`state`、`error`、`queue` 與 `settings`。 |
+| `PUT` | `/api/accounts/{id}/edition` | 更新並持久化帳號 `meta.json` 中的客戶端版本。請求主體為 `{"edition": "cn"\|"global"}`；成功回傳 `{"id": "<uid>", "edition": "...", "needs_restart": true\|false}`。修改後須重啟帳號生效；無效 `edition` 回傳 `400`，帳號不存在回傳 `404`。 |
 | `DELETE` | `/api/accounts/{id}` | 停止帳號監聽器、刪除 `~/.dingtalkx/accounts/<uid>/` 目錄並清除記憶體記錄桶（保留共用 `messages.jsonl`）。此操作不可撤銷；回傳 `{"ok": true}`。 |
 | `POST` | `/api/accounts/{id}/start` | 啟動帳號監聽器。若監聽器已在運行則維持現狀；回傳 `{"id": "<uid>", "state": "..."}`。 |
 | `POST` | `/api/accounts/{id}/stop` | 停止帳號監聽器並關閉其 `AgentDispatcher` 與 LWP 連線；回傳 `{"id": "<uid>", "state": "stopped"}`。 |

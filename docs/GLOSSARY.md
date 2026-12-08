@@ -20,6 +20,7 @@
 | 長連線 | Persistent Connection | 透過 `LwpClient` 與釘釘伺服器維持的單條持續連線，搭配 42 秒週期心跳維持連線有效。 |
 | 訊框 | Frame | LWP 協定的單一請求、回應或推送資料單元，由起始行、標頭區與主體 (body) 組成，標頭與主體以 `\n\n` 分隔。 |
 | 標頭設定檔 | Header Profile | `dingtalkx/lwp/wire.py` 定義的固定標頭集合與順序規範，例如 `login`、`reg_small`、`warm`、`hb_cold`、`hb_bare`。 |
+| 客戶端版本 | `edition` (`cn` / `global`) | 區分中國版釘釘 (`cn`，杭州機房) 與 DingTalk 國際版 (`global`，新加坡機房 `SGUNIT` 與海外 UA 標記) 的連線設定，持久化於帳號 `meta.json`。 |
 | 裝置識別碼 | `did` / Device ID | 32 位元十六進位字串，用於標識 LWP 連線裝置。Web 控制台每次掃碼登入會隨機產生。 |
 | 工作階段註冊 | `/reg` | 登入取得 `oauth_k1:` 存取權杖後，向伺服器送出 `/reg` 請求將帳號身分綁定至目前長連線的程序。 |
 | 推送確認 | Push ACK | 收到伺服器 `/s/` 推送訊框後回傳的確認訊框；未回傳確認可能導致伺服器中斷連線。 |

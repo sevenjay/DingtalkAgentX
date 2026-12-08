@@ -1,6 +1,6 @@
 <div align="center">
 
-[![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=FFD43B&labelColor=232838)](requirements.txt)
+[![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=FFD43B&labelColor=232838)](requirements.txt)
 [![GitHub stars](https://img.shields.io/github/stars/cv-cat/DingtalkAgentX?style=flat-square&logo=github&labelColor=232838&color=E3A008)](https://github.com/cv-cat/DingtalkAgentX/stargazers)
 [![DingTalk](https://img.shields.io/badge/platform-DingTalk%20%C2%B7%20%E9%87%98%E9%87%98-3370FF?style=flat-square&labelColor=232838)](#快速開始)
 [![Claude Code · Codex](https://img.shields.io/badge/agent-Claude%20Code%20%C2%B7%20Codex-D97757?style=flat-square&labelColor=232838)](#核心特色)
@@ -23,12 +23,13 @@ DingtalkAgentX（系統介面與部分程式碼亦記為 `DingAgentX`）是一�
 
 ## 快速開始
 
-前置條件：已安裝 Python 3.9+；若要啟用 Agent 自動回覆，本機須預先安裝 `claude`（Claude Code）或 `codex`（Codex）CLI。
+前置條件：已安裝 Python 3.12+；若要啟用 Agent 自動回覆，本機須預先安裝 `claude`（Claude Code）或 `codex`（Codex）CLI。
 
 ```bash
 git clone https://github.com/cv-cat/DingtalkAgentX.git && cd DingtalkAgentX
 pip install -r requirements.txt
-python -m dingtalkx.web --port 8770    # 開啟 http://127.0.0.1:8770，以釘釘 App「掃一掃」新增帳號
+python -m dingtalkx.web --port 8770                     # 開啟 http://127.0.0.1:8770，掃碼頁面可切換中國版 / DingTalk 國際版
+python -m dingtalkx.web --port 8770 --edition global    # 選用：將預設版本設為 DingTalk 國際版
 ```
 
 完成掃碼登入後，在帳號「概览」頁啟動監聽；如需啟用 Coding Agent，於「设置」分頁選擇後端並設定觸發過濾規則後，**重新啟動帳號**即可生效。完整步驟見 [快速開始與安裝指南](docs/getting-started.md) 。
@@ -47,7 +48,7 @@ python -m dingtalkx.web --port 8770    # 開啟 http://127.0.0.1:8770，以釘�
 
 - **無需建立機器人**：直接使用個人釘釘帳號透過加密長連線收發訊息。
 - **整合本機 Coding Agent**：支援接入本機 Claude Code 或 Codex CLI，預設每個會話維持獨立持久上下文（亦可設定為帳號全域共用）。
-- **多帳號同時在線**：每個釘釘帳號擁有獨立的 `~/.dingtalkx/accounts/<uid>/` 目錄，掃碼即可新增並各自獨立運行。
+- **多帳號與雙版本同時在線**：每個釘釘帳號擁有獨立的 `~/.dingtalkx/accounts/<uid>/` 目錄並記錄所屬客戶端版本 (`cn` / `global`) ，同一控制台可同時登入並運行中國版與 DingTalk 國際版帳號。
 - **本機優先與低暴露面**：登入憑證、設定、記憶與訊息流水全數儲存在 `~/.dingtalkx/`，Web 控制台預設僅監聽 `127.0.0.1`。
 
 ## 運作機制
@@ -88,7 +89,7 @@ python cli.py send <conversation_id> <text>                # 以 credentials.jso
 | [系統架構與協定設計](docs/architecture.md) | 模組分層、訊息處理流水線、LWS 加密握手與 ChaCha20-Poly1305 記錄層、LWP 訊框與本機儲存結構。 | 開發者、協定研究人員 |
 | [設定參考與 Agent 整合指南](docs/configuration-and-agent.md) | Web 控制台各分頁操作、`settings.json` 完整參數、觸發條件判定順序、長期記憶與排程任務機制。 | 導入人員、維運人員 |
 | [命令列工具參考](docs/cli-reference.md) | `ding.py` 通道工具與 `cli.py` 底層協定工具的完整指令、旗標、環境變數與憑證路徑差異。 | 開發者、維運人員、Agent 工具開發者 |
-| [Web 控制台 API 與程式介面參考](docs/api-reference.md) | 35 個本機 REST API 端點的請求方法、參數、回應格式與狀態碼說明，並附 `DingTalkApi` Python 方法總覽。 | 開發者、整合人員 |
+| [Web 控制台 API 與程式介面參考](docs/api-reference.md) | 36 個本機 REST API 端點的請求方法、參數、回應格式與狀態碼說明，並附 `DingTalkApi` Python 方法總覽。 | 開發者、整合人員 |
 | [安全模型、風險限制與疑難排解](docs/security-and-troubleshooting.md) | 權限風險控管、本機網路隔離、已知實作限制、邊界行為與常見異常排查程序。 | 系統管理員、維運人員 |
 | [專案術語表](docs/GLOSSARY.md) | 全套文件採用的繁體中文標準術語與英文對照表。 | 文件維護者、所有讀者 |
 
@@ -114,7 +115,7 @@ DingtalkAgentX/
 │   ├── agent.py                 # 本機 Coding Agent 子行程封裝（Claude Code / Codex / Null）
 │   ├── memory.py                # 帳號長期記憶（memory.md，§ 分隔，2000 字上限）
 │   ├── tasks.py                 # 排程任務解析、儲存與到期判斷（tasks.json）
-│   ├── web.py                   # aiohttp Web 控制台後端與 35 個 REST API 端點
+│   ├── web.py                   # aiohttp Web 控制台後端與 36 個 REST API 端點
 │   ├── reg_frame_template.bin   # /reg 工作階段註冊訊框主體範本
 │   ├── web_static/
 │   │   └── index.html           # Web 控制台單頁前端應用程式（SPA）
