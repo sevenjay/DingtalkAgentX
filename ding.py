@@ -195,7 +195,8 @@ def cmd_send(args) -> int:
                            uid=account_id,
                            nick=meta.get('nick') or (meta.get('profile') or {}).get('name') or account_id,
                            state_file=os.path.join(_acc.BASE, account_id, 'rules.json'),
-                           cfg=_acc.get_settings(account_id), agent=False)
+                           cfg=_acc.get_settings(account_id), agent=False,
+                           edition=_acc.effective_edition(account_id))
         try:
             await lis.start()
             for _ in range(60):

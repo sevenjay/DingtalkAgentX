@@ -8,7 +8,48 @@
 """
 from __future__ import annotations
 
+import logging
+import os
+import re
+
 from .. import consts
+
+log = logging.getLogger("dingtalkx.lwp")
+
+_EDITION_ALIASES = {
+    "cn": "cn",
+    "china": "cn",
+    "mainland": "cn",
+    "domestic": "cn",
+    "global": "global",
+    "overseas": "global",
+    "oversea": "global",
+    "intl": "global",
+    "international": "global",
+}
+
+
+def normalize_edition(edition: str | None, *, strict: bool = False) -> str:
+    """正規化客戶端版本識別值 (cn / global)；空值回傳空字串."""
+    raw = (edition or "").strip().lower()
+    if not raw:
+        return ""
+    mapped = _EDITION_ALIASES.get(raw)
+    if mapped:
+        return mapped
+    if strict:
+        raise ValueError(f"不支援的版本設定: {edition!r}（僅支援 cn / global）")
+    log.warning("未知的版本設定 edition=%r，忽略並回退預設值", edition)
+    return ""
+
+
+def resolve_edition(edition: str | None = None) -> str:
+    """解析生效版本: 顯式參數 > DINGTALKX_EDITION > 預設 cn."""
+    for cand in (edition, os.environ.get("DINGTALKX_EDITION")):
+        norm = normalize_edition(cand)
+        if norm:
+            return norm
+    return consts.DEFAULT_EDITION
 
 
 def pack_str(s: str) -> bytes:
@@ -78,17 +119,99 @@ def encode_frame(uri: str, mid: int, headers: list[tuple[str, str]], body: bytes
     return ("\n".join(lines) + "\n\n").encode() + body
 
 
-def _static(ctx) -> dict[str, str]:
+def resolve_client_profile(ctx=None, edition: str | None = None) -> dict[str, str]:
+    """解析目前生效的客戶端識別標頭設定（支援每連線獨立 edition 與環境變數覆寫）."""
+    ed = resolve_edition(edition or getattr(ctx, "edition", None))
+    preset = consts.EDITIONS[ed]
+
+    app_key = (getattr(ctx, "app_key", "") or os.environ.get("DINGTALKX_APP_KEY") or consts.APP_KEY).strip()
+    tz = (getattr(ctx, "tz", "") or os.environ.get("DINGTALKX_TZ") or preset["tz"]).strip()
+    locale = (getattr(ctx, "locale", "") or os.environ.get("DINGTALKX_LOCALE") or "").strip()
+    channel = (getattr(ctx, "channel", "") or os.environ.get("DINGTALKX_CHANNEL") or "").strip()
+    ua_override = (getattr(ctx, "ua", "") or os.environ.get("DINGTALKX_UA") or "").strip()
+    if ua_override:
+        ua = ua_override
+    else:
+        ua = preset["ua"]
+        if locale:
+            ua = re.sub(r";[A-Za-z_]+\)", f";{locale})", ua, count=1)
+        if channel:
+            ua = ua.replace(f"Channel/{consts.CHANNEL}", f"Channel/{channel}")
+
+    global_edition = (
+        getattr(ctx, "global_edition", "")
+        or os.environ.get("DINGTALKX_GLOBAL_EDITION")
+        or ""
+    ).strip()
+
+    ctx_glo = getattr(ctx, "client_glo_unit", None)
+    if ctx_glo is not None:
+        glo_unit = str(ctx_glo).strip()
+    elif "DINGTALKX_CLIENT_GLO_UNIT" in os.environ:
+        glo_unit = os.environ["DINGTALKX_CLIENT_GLO_UNIT"].strip()
+    else:
+        glo_unit = preset["glo_unit"]
+
     return {
-        "app-key": consts.APP_KEY,
+        "edition": ed,
+        "app-key": app_key,
+        "tz": tz,
+        "ua": ua,
+        "dt-global-edition": global_edition,
+        "client-glo-unit": glo_unit,
+    }
+
+
+def _static(ctx) -> dict[str, str]:
+    prof = resolve_client_profile(ctx)
+    return {
+        "app-key": prof["app-key"],
         "cs-idx-ver": "0",
         "did": ctx.device_id,
         "dt": "p",
-        "tz": consts.TZ,
-        "ua": consts.USER_AGENT,
+        "tz": prof["tz"],
+        "ua": prof["ua"],
         "vhost": consts.VHOST,
         "wv": consts.WV,
+        "dt-global-edition": prof["dt-global-edition"],
+        "client-glo-unit": prof["client-glo-unit"],
     }
+
+
+def _inject_optional_headers(rows: list[tuple[str, str]], st: dict[str, str]) -> list[tuple[str, str]]:
+    """若啟用 dt-global-edition / client-glo-unit，按字母序插入並同步更新 cache-header."""
+    extras = [
+        (k, st[k])
+        for k in ("client-glo-unit", "dt-global-edition")
+        if st.get(k)
+    ]
+    if not extras:
+        return rows
+
+    has_len = bool(rows and rows[-1][0] == "len")
+    tail = [rows[-1]] if has_len else []
+    head = list(rows[:-1] if has_len else rows)
+
+    existing_keys = {k for k, _ in head}
+    for k, v in extras:
+        if k not in existing_keys:
+            head.append((k, v))
+            existing_keys.add(k)
+
+    # 同步將額外標頭納入 cache-header（保持原本空白分隔的字母排序）
+    new_head: list[tuple[str, str]] = []
+    for k, v in head:
+        if k == "cache-header":
+            parts = v.split()
+            for ek, _ in extras:
+                if ek not in parts:
+                    parts.append(ek)
+            parts.sort()
+            v = " ".join(parts)
+        new_head.append((k, v))
+
+    new_head.sort(key=lambda kv: kv[0])
+    return new_head + tail
 
 
 def headers_for(profile: str, ctx, body: bytes) -> list[tuple[str, str]]:
@@ -108,9 +231,9 @@ def headers_for(profile: str, ctx, body: bytes) -> list[tuple[str, str]]:
             ("wv", st["wv"]),
             ("len", str(blen)),
         ]
-        return keys
+        return _inject_optional_headers(keys, st)
     if profile == "hb_cold":
-        return [
+        return _inject_optional_headers([
             ("app-key", st["app-key"]),
             ("cache-header", consts.CACHE_LOGIN),
             ("cs-idx-ver", st["cs-idx-ver"]),
@@ -119,11 +242,11 @@ def headers_for(profile: str, ctx, body: bytes) -> list[tuple[str, str]]:
             ("ua", st["ua"]),
             ("vhost", st["vhost"]),
             ("wv", st["wv"]),
-        ]
+        ], st)
     if profile == "hb_bare":
         return []
     if profile == "reg_init_short":
-        return [
+        return _inject_optional_headers([
             ("app-key", st["app-key"]),
             ("cache-header", consts.CACHE_LOGIN),
             ("cs-idx-ver", st["cs-idx-ver"]),
@@ -132,9 +255,9 @@ def headers_for(profile: str, ctx, body: bytes) -> list[tuple[str, str]]:
             ("ua", st["ua"]),
             ("vhost", st["vhost"]),
             ("wv", st["wv"]),
-        ]
+        ], st)
     if profile == "reg_init_full":
-        return [
+        return _inject_optional_headers([
             ("app-key", st["app-key"]),
             ("cache-header", consts.CACHE_LOGIN),
             ("cs-idx-ver", st["cs-idx-ver"]),
@@ -145,9 +268,9 @@ def headers_for(profile: str, ctx, body: bytes) -> list[tuple[str, str]]:
             ("vhost", st["vhost"]),
             ("via", ctx.via),
             ("wv", st["wv"]),
-        ]
+        ], st)
     if profile == "reg_small":
-        return [
+        return _inject_optional_headers([
             ("app-key", st["app-key"]),
             ("cache-header", consts.CACHE_REG),
             ("cs-idx-ver", st["cs-idx-ver"]),
@@ -162,7 +285,7 @@ def headers_for(profile: str, ctx, body: bytes) -> list[tuple[str, str]]:
             ("vhost", st["vhost"]),
             ("wv", st["wv"]),
             ("len", str(blen)),
-        ]
+        ], st)
     if profile == "reg_corp":
         rows = [
             ("app-key", st["app-key"]),
@@ -181,9 +304,9 @@ def headers_for(profile: str, ctx, body: bytes) -> list[tuple[str, str]]:
             ("wv", st["wv"]),
             ("len", str(blen)),
         ]
-        return rows
+        return _inject_optional_headers(rows, st)
     if profile == "reg_sub":
-        return [
+        return _inject_optional_headers([
             ("app-key", st["app-key"]),
             ("cache-header", consts.CACHE_REG_CORP),
             ("cs-idx-ver", st["cs-idx-ver"]),
@@ -199,7 +322,7 @@ def headers_for(profile: str, ctx, body: bytes) -> list[tuple[str, str]]:
             ("via", ctx.via),
             ("wv", st["wv"]),
             ("len", str(blen)),
-        ]
+        ], st)
     if profile == "warm":
         rows = [("dt", st["dt"])]
         if blen:

@@ -14,6 +14,13 @@ USER_AGENT = (
     f"Channel/{CHANNEL} Architecture/x86_64 Gaea/{GAEA_VERSION}"
 )
 
+# 國際版 UA: 在 Architecture/x86_64 後加入 2ndType/overseas pt/global 並使用 en_US
+USER_AGENT_GLOBAL = (
+    f"Win/10.0 (Windows NT;en_US) App/{APP_VERSION} "
+    f"AliApp(DingTalk/{APP_VERSION}) com.dingtalk.win/{COMPILE_VERSION} "
+    f"Channel/{CHANNEL} Architecture/x86_64 2ndType/overseas pt/global Gaea/{GAEA_VERSION}"
+)
+
 # 匿名默认值: 实际运行一律由账号登录态覆盖
 # (web 控制台扫码随机生成 did, 登录后 uid/nick/avatar/org 全部来自服务端返回).
 UID = "0"
@@ -57,6 +64,8 @@ VIA = "lws://0.0.0.0:443?isp=mobile&rm=na620&sni=dk&source=aladdin&static=1&"
 
 # 长链服务器 (主)
 LWS_HOST = "lws-desktop.dingtalk.com"
+LWS_SG_HOST = "lws-sg.dingtalk.com"
+LWS_US_HOST = "lws-us.dingtalk.com"
 LWS_PORT = 443
 LWS_SNI = "dk"
 # 备用
@@ -64,6 +73,40 @@ LWS_EOS_HOST = "lws-eos.dingtalk.com"
 TLS_HOST = "tls-desktop.dingtalk.com"
 BACKUP_LWS_HOST = "backup.lws.dingtalk.com"
 BACKUP_HTTP_HOST = "backup.http.dingtalk.com"
+
+# 區域節點預設: region -> (host, direct_ip)
+# - auto / dns: 透過本機 DNS 解析 lws-desktop.dingtalk.com（海外會自動導向新加坡 SGUNIT）
+# - sg: 新加坡國際節點 lws-sg.dingtalk.com (SGUNIT)
+# - us: 美國國際節點 lws-us.dingtalk.com (US)
+# - cn: 中國杭州直連 IP 59.82.29.130 (HZ)
+LWS_REGIONS = {
+    "auto": (LWS_HOST, ""),
+    "dns": (LWS_HOST, ""),
+    "sg": (LWS_SG_HOST, ""),
+    "us": (LWS_US_HOST, ""),
+    "cn": (LWS_HOST, "59.82.29.130"),
+}
+
+# 客戶端版本單一選項預設（cn=中國版 / global=國際版）
+DEFAULT_EDITION = "cn"
+EDITIONS = {
+    "cn": {
+        "label": "钉钉（中国版）",
+        "short_label": "中国版",
+        "region": "cn",
+        "glo_unit": "",
+        "tz": TZ,
+        "ua": USER_AGENT,
+    },
+    "global": {
+        "label": "DingTalk（国际版）",
+        "short_label": "国际版",
+        "region": "sg",
+        "glo_unit": "SGUNIT",
+        "tz": "Asia/Singapore",
+        "ua": USER_AGENT_GLOBAL,
+    },
+}
 
 # 备用 lws 直连地址池 (带 pub-key pin)
 LWS_SERVERS = [

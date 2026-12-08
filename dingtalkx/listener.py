@@ -22,9 +22,10 @@ from typing import Callable, Optional
 import msgpack
 import zlib
 
+from . import accounts as accounts_mod
 from . import consts
 from .lwp.client import LwpClient
-from .lwp.wire import pack
+from .lwp.wire import pack, resolve_edition
 from .api import get_state_body, ack_diff_body, update_to_view_body, send_text_body
 
 DATA_DIR = os.path.expanduser("~/.dingtalkx")
@@ -181,7 +182,8 @@ class DingListener:
     def __init__(self, token: Optional[str] = None, reg_body: Optional[bytes] = None,
                  nick: str = NICK, state_file: Optional[str] = None,
                  did: Optional[str] = None, uid: Optional[str] = None,
-                 cfg: Optional[dict] = None, agent: bool = True):
+                 cfg: Optional[dict] = None, agent: bool = True,
+                 edition: Optional[str] = None):
         frame_token, frame_body = load_reg_frame()
         self.token = token or frame_token
         self.reg_body = reg_body or frame_body
@@ -191,6 +193,8 @@ class DingListener:
         self.did = did or consts.DID
         self.uid = str(uid or consts.UID)
         self.account_id = self.uid
+        saved_ed = accounts_mod.edition_of(self.uid) if self.uid.isdigit() else ""
+        self.edition = resolve_edition(edition or saved_ed or None)
         self.cfg = cfg or {}
         self.agent_enabled = agent
         self.dispatcher = None
@@ -227,6 +231,7 @@ class DingListener:
             "error": self.error,
             "uid": consts.UID,
             "nick": self.nick,
+            "edition": self.edition,
             "started_at": self.started_at,
             "rules": len([r for r in self.rules if r.enabled]),
             "messages": len(self.messages),
@@ -302,7 +307,7 @@ class DingListener:
     async def _session(self):
         self.state = "connecting"
         self.error = ""
-        c = LwpClient()
+        c = LwpClient(edition=self.edition)
         self.client = c
         c.device_id = self.did
         c.token = self.token
@@ -314,7 +319,7 @@ class DingListener:
         self.state = "running"
         self.started_at = int(time.time() * 1000)
         self._start_ms = self.started_at
-        self.log(f'连接成功 did={self.did[:8]}… /reg 200')
+        self.log(f'连接成功 edition={c.edition} region={c.region} dc={info.get("dc")!r} did={self.did[:8]}… /reg 200')
         # agent dispatcher (设置里 agent_backend != none 时挂载)
         self._setup_agent()
         # 真实资料: getMyUserProfileExtension → 姓名/头像/手机/组织 (meta.profile)

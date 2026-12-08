@@ -309,7 +309,12 @@ html.dark, :root[data-theme="dark"] { --logo-head: #8fb0ff; }
 .qr-check { position: absolute; inset: 0; display: grid; place-items: center; }
 .qr-check span { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 999px; background: var(--success); color: #fff; }
 .qr-check svg { width: 24px; height: 24px; }
-.login-msg { margin-top: 12px; min-height: 24px; font-size: 13px; line-height: 21px; color: var(--fg-2); }
+.login-msg { margin-top: 12px; min-height: 24px; max-width: 100%; text-align: center; white-space: pre-line; word-break: break-word; font-size: 13px; line-height: 21px; color: var(--fg-2); }
+.seg-pills { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--fill-2); }
+.seg-pill { height: 30px; padding: 0 14px; border-radius: 999px; font-size: 13px; font-weight: 500; color: var(--fg-2); white-space: nowrap; transition: background 120ms, color 120ms; }
+.seg-pill:hover { color: var(--fg-1); }
+.seg-pill.on { background: var(--surface-3); color: var(--fg-1); box-shadow: var(--shadow-raised); }
+.edition-hint { margin-top: 8px; text-align: center; font-size: 12px; line-height: 18px; color: var(--fg-3); }
 
 /* 概览 */
 .ov-wrap { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 960px; margin: 0 auto; padding: 32px 24px 96px; }
@@ -539,6 +544,8 @@ const stateTone = (s) => (STATE[s] || [null, 'idle'])[1];
 const isActive = (s) => ['starting', 'connecting', 'running', 'reconnecting'].includes(s);
 const stateDot = (s) => `<span class="state-dot tone-${stateTone(s)}" aria-hidden="true"></span>`;
 const stateBadge = (s) => `<span class="state-badge sb-${stateTone(s)}">${stateDot(s)}${stateLabel(s)}</span>`;
+const editionLabel = (ed) => ed === 'global' ? 'DingTalk（国际版）' : '钉钉（中国版）';
+const editionTag = (ed) => ed === 'global' ? '<span class="tag">国际版</span>' : '';
 
 /* ---------- 头像 ---------- */
 function avatarImg(name, size, uid, account) {
@@ -693,14 +700,24 @@ function bindAccountMenu() {
 /* ============================================================
    扫码登录
    ============================================================ */
-function loginPanelHTML(snap, failed) {
+function loginPanelHTML(snap, failed, edition) {
+  const ed = edition || (snap && snap.edition) || (S.meta && S.meta.default_edition) || 'cn';
   const qr = snap && snap.qr
     ? `<img src="${snap.qr}" alt="登录二维码" class="${snap.state === 'scanned' ? 'scanned' : ''}">`
     : '<div class="qr-pulse"></div>';
   const check = snap && snap.state === 'scanned' ? `<div class="qr-check"><span>${icon('check')}</span></div>` : '';
-  const msg = snap ? (snap.state === 'failed' ? snap.message : snap.state === 'scanned' ? snap.message : '请使用钉钉 App 的「扫一扫」') : '正在获取二维码…';
+  const defaultTip = ed === 'global' ? '请使用 DingTalk（国际版）App 的「扫一扫」' : '请使用钉钉 App 的「扫一扫」';
+  const msg = snap ? (snap.state === 'failed' ? snap.message : snap.state === 'scanned' ? snap.message : defaultTip) : '正在获取二维码…';
+  const hint = ed === 'global'
+    ? '适用于非 +86 手机号或邮箱账号（新加坡节点）'
+    : '适用于 +86 手机号账号（杭州节点）';
   return `
     <div class="login-panel">
+      <div class="seg-pills" role="tablist" aria-label="选择钉钉版本">
+        <button type="button" class="seg-pill press ${ed === 'cn' ? 'on' : ''}" data-login-ed="cn" role="tab" aria-selected="${ed === 'cn'}">中国版</button>
+        <button type="button" class="seg-pill press ${ed === 'global' ? 'on' : ''}" data-login-ed="global" role="tab" aria-selected="${ed === 'global'}">国际版 (DingTalk)</button>
+      </div>
+      <p class="edition-hint">${hint}</p>
       <div class="qr-box">${qr}${check}</div>
       <p class="login-msg">${X(msg)}</p>
       ${failed ? btn(icon('refresh') + '重新获取', 'secondary', 'sm', '', 'data-login-retry') : ''}
@@ -708,38 +725,92 @@ function loginPanelHTML(snap, failed) {
 }
 
 function mountLogin(container, onDone) {
-  let dead = false, timer = 0, done = false, key = '';
+  let dead = false, timer = 0, done = false, key = '', lastSig = '', pollCount = 0, gen = 0;
+  let edition = (S.meta && S.meta.default_edition) || 'cn';
   const el = () => container;
-  const start = async () => {
-    el().innerHTML = loginPanelHTML(null);
-    try {
-      const first = await api('POST', '/accounts/add');
-      key = first.account_id;
-      tick();
-    } catch (e) {
-      if (!dead) { el().innerHTML = loginPanelHTML({ state: 'failed', message: e.message }, true); bindRetry(); }
+  const cancelCurrent = () => {
+    clearTimeout(timer);
+    timer = 0;
+    if (!done && key) {
+      const oldKey = key;
+      key = '';
+      api('DELETE', `/accounts/${enc(oldKey)}/login`).catch((e) => console.warn('[DingAgentX][login] 取消掃碼 API 失敗:', e));
     }
   };
-  const bindRetry = () => { const b = el().querySelector('[data-login-retry]'); if (b) b.onclick = () => { el().innerHTML = loginPanelHTML(null); start(); }; };
-  const tick = async () => {
-    if (dead) return;
+  const bindControls = () => {
+    el().querySelectorAll('[data-login-ed]').forEach((b) => {
+      b.onclick = () => {
+        const nextEd = b.dataset.loginEd;
+        if (!nextEd || nextEd === edition || done) return;
+        console.info('[DingAgentX][login] 切換登入版本', edition, '->', nextEd);
+        edition = nextEd;
+        cancelCurrent();
+        start();
+      };
+    });
+    const retry = el().querySelector('[data-login-retry]');
+    if (retry) retry.onclick = () => {
+      console.info('[DingAgentX][login] 使用者點擊重新獲取 edition=', edition);
+      cancelCurrent();
+      start();
+    };
+  };
+  const draw = (snap, failed) => {
+    el().innerHTML = loginPanelHTML(snap, failed, edition);
+    bindControls();
+  };
+  const start = async () => {
+    const myGen = ++gen;
+    draw(null, false);
+    lastSig = ''; pollCount = 0;
+    try {
+      console.info('[DingAgentX][login] 發起掃碼登入 POST /api/accounts/add edition=', edition);
+      const first = await api('POST', '/accounts/add', { edition });
+      if (dead || myGen !== gen) {
+        if (first && first.account_id) api('DELETE', `/accounts/${enc(first.account_id)}/login`).catch(() => {});
+        return;
+      }
+      key = first.account_id;
+      console.info('[DingAgentX][login] 取得登入流程 key=', key, 'edition=', first.edition, 'initial_state=', first.state);
+      tick(myGen);
+    } catch (e) {
+      console.error('[DingAgentX][login] 發起掃碼登入失敗:', e);
+      if (!dead && myGen === gen) { draw({ state: 'failed', message: e.message }, true); }
+    }
+  };
+  const tick = async (myGen) => {
+    if (dead || myGen !== gen || !key) return;
+    pollCount++;
     try {
       const s = await api('GET', `/accounts/${enc(key)}/login/status`);
-      if (dead) return;
-      el().innerHTML = loginPanelHTML(s, s.state === 'failed');
-      bindRetry();
-      if (s.state === 'success') { done = true; onDone(s.account_id); return; }
-      if (s.state !== 'failed' && s.state !== 'cancelled') timer = setTimeout(tick, 1500);
-      else if (s.state === 'cancelled') { /* flow gone */ }
+      if (dead || myGen !== gen) return;
+      const sig = `${s.state}|${Boolean(s.qr)}|${s.message}|${s.account_id}|${s.edition || ''}`;
+      if (sig !== lastSig || pollCount % 10 === 0) {
+        lastSig = sig;
+        console.info('[DingAgentX][login] 輪詢狀態', {
+          key, edition, pollCount, state: s.state, message: s.message,
+          account_id: s.account_id, hasQr: Boolean(s.qr), qrLen: (s.qr || '').length,
+        });
+      }
+      draw(s, s.state === 'failed');
+      if (s.state === 'success') {
+        console.info('[DingAgentX][login] 登入成功 account_id=', s.account_id, 'edition=', edition);
+        done = true; onDone(s.account_id); return;
+      }
+      if (s.state !== 'failed' && s.state !== 'cancelled') timer = setTimeout(() => tick(myGen), 1500);
+      else if (s.state === 'cancelled') { console.warn('[DingAgentX][login] 登入流程已取消 key=', key); }
+      else if (s.state === 'failed') { console.error('[DingAgentX][login] 登入流程失敗 key=', key, 'message=', s.message); }
     } catch (e) {
       // pending key 失效 (服务重启): 重新发起
-      if (!dead) { el().innerHTML = loginPanelHTML(null); start(); return; }
+      console.warn('[DingAgentX][login] 輪詢狀態失敗，將重新發起掃碼 key=', key, 'err=', e);
+      if (!dead && myGen === gen) { key = ''; start(); return; }
     }
   };
   start();
   return () => {
-    dead = true; clearTimeout(timer);
-    if (!done && key) api('DELETE', `/accounts/${enc(key)}/login`).catch(() => {});
+    console.info('[DingAgentX][login] 卸載掃碼元件', { key, edition, done, dead });
+    dead = true; gen++;
+    cancelCurrent();
   };
 }
 
@@ -769,7 +840,14 @@ function openAddDialog() {
   const close = openDialog('添加账号', '', {
     onMount(root, closefn) {
       cancel = mountLogin(root.querySelector('.dialog-body'), async (id) => {
-        closefn(); await refresh(); toast('登录成功'); nav(`/a/${enc(id)}/overview`);
+        console.info('[DingAgentX][login] 添加帳號彈窗 onDone id=', id);
+        closefn();
+        await refresh();
+        const found = S.accounts.some((a) => a.id === id);
+        console.info('[DingAgentX][login] refresh 完成 accounts=', S.accounts.map((a) => a.id), 'found=', found);
+        if (!found) console.error('[DingAgentX][login] 警告：登入回傳成功，但帳號列表中找不到 id=', id);
+        toast('登录成功');
+        nav(`/a/${enc(id)}/overview`);
       });
     },
     onClose() { if (cancel) cancel(); },
@@ -1040,7 +1118,7 @@ function pageAccounts() {
             <button class="acc-top press" data-nav="/a/${enc(a.id)}/overview">
               ${a.avatar ? avatarImg(a.name, 'lg', a.id, a.id) : avatar(a.name, 'lg')}
               <span style="min-width:0;flex:1">
-                <span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;line-height:24px;font-weight:500">${X(a.name)}</span>
+                <span style="display:flex;align-items:center;gap:6px"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;line-height:24px;font-weight:500">${X(a.name)}</span>${editionTag(a.edition)}</span>
                 <span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;color:var(--fg-3)">${X(a.id)}${a.error ? ' · ' + X(a.error) : ''}</span>
               </span>
             </button>
@@ -1108,7 +1186,7 @@ function pageOverview(a, data) {
         ${a.avatar ? avatarImg(a.name, 'xl', a.id, a.id) : avatar(a.name, 'xl')}
         <div class="ov-name">
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
-            <h1>${X(a.name)}</h1>${stateBadge(a.state)}
+            <h1>${X(a.name)}</h1>${stateBadge(a.state)}${editionTag(a.edition)}
           </div>
           <p class="sub">${[a.company, a.backend === 'none' ? '' : ({ claude: 'Claude Code', codex: 'Codex' }[a.backend] || a.backend)].filter(Boolean).join(' · ') || X(a.id)}${busy ? ` · 处理中 ${q.busy}，排队 ${q.queued}` : ''}</p>
         </div>
@@ -1499,6 +1577,16 @@ function pageSettings(a, detail) {
               <div class="body"><div class="title">随控制台自动启动</div><div class="sub">打开控制台时自动开始接收消息。</div></div>
               <button type="button" class="switch press ${s.autostart ? 'on' : ''}" id="set-autostart" role="switch" aria-checked="${!!s.autostart}" aria-label="随控制台自动启动"></button>
             </div>
+            <div class="field" style="padding-top:12px;border-top:1px solid var(--line-1)">
+              <label>客户端版本</label>
+              <div style="display:flex;flex-wrap:wrap;gap:8px" id="acc-editions">
+                ${((S.meta && S.meta.editions) || [{ id: 'cn', label: '钉钉（中国版）' }, { id: 'global', label: 'DingTalk（国际版）' }]).map((ed) => {
+                  const curEd = (detail && detail.edition) || a.edition || 'cn';
+                  return `<button type="button" class="press btn btn-sm ${curEd === ed.id ? 'btn-primary' : 'btn-secondary'}" data-acc-ed="${ed.id}">${X(ed.label)}</button>`;
+                }).join('')}
+              </div>
+              <div class="hint">登录时会自动记录。仅用于修正历史账号或连接区域，修改后需重启账号生效；中国版 (+86) 与国际版凭证不可跨版本混用。</div>
+            </div>
           </div>
         </section>
         <section class="set-section" id="s-agent">
@@ -1646,6 +1734,25 @@ function mountSettings(a) {
       await api('PUT', `/accounts/${enc(a.id)}/settings`, cur);
     });
   };
+  const edBox = document.getElementById('acc-editions');
+  if (edBox) {
+    edBox.querySelectorAll('[data-acc-ed]').forEach((b) => {
+      b.onclick = async () => {
+        const nextEd = b.dataset.accEd;
+        await attempt(async () => {
+          const res = await api('PUT', `/accounts/${enc(a.id)}/edition`, { edition: nextEd });
+          edBox.querySelectorAll('[data-acc-ed]').forEach((x) => {
+            x.classList.toggle('btn-primary', x.dataset.accEd === res.edition);
+            x.classList.toggle('btn-secondary', x.dataset.accEd !== res.edition);
+          });
+          await refresh();
+          toast(res.needs_restart
+            ? `已切换为${editionLabel(res.edition)}，请重启账号生效`
+            : `已切换为${editionLabel(res.edition)}`);
+        });
+      };
+    });
+  }
   const rows = document.getElementById('rule-rows');
   const addRow = () => { rows.insertAdjacentHTML('beforeend', ruleRow({ enabled: true })); bindRows(); };
   document.getElementById('rule-add').onclick = addRow;
@@ -1941,7 +2048,15 @@ async function render() {
   if (r.view === 'entry' && S.loaded && !S.error && !S.accounts.length) {
     const slot = document.querySelector('.login-slot');
     if (slot && !slot.firstChild) {
-      const cancel = mountLogin(slot, async (id) => { await refresh(); toast('登录成功'); nav(`/a/${enc(id)}/overview`); });
+      const cancel = mountLogin(slot, async (id) => {
+        console.info('[DingAgentX][login] 入口頁掃碼 onDone id=', id);
+        await refresh();
+        const found = S.accounts.some((a) => a.id === id);
+        console.info('[DingAgentX][login] refresh 完成 accounts=', S.accounts.map((a) => a.id), 'found=', found);
+        if (!found) console.error('[DingAgentX][login] 警告：登入回傳成功，但帳號列表中找不到 id=', id);
+        toast('登录成功');
+        nav(`/a/${enc(id)}/overview`);
+      });
       pageCleanup.push(cancel);
     }
   }

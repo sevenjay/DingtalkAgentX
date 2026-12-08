@@ -29,7 +29,9 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
+import sys
 import time
 from collections import deque
 
@@ -38,6 +40,35 @@ from aiohttp import web
 from . import accounts, consts, memory as memory_mod, profile as profile_mod
 from .agent import BACKENDS, runtimes
 from .listener import DingListener, DATA_DIR, MSG_LOG, REG_FRAME
+
+log = logging.getLogger('dingtalkx.web')
+LOG_FILE = os.path.join(DATA_DIR, 'console.log')
+
+
+def _setup_logging():
+    """初始化 dingtalkx 統一的終端與檔案日誌輸出."""
+    root = logging.getLogger('dingtalkx')
+    if getattr(root, '_dingtalkx_configured', False):
+        return
+    level_name = (os.environ.get('DINGTALKX_LOG_LEVEL') or 'INFO').upper()
+    level = getattr(logging, level_name, logging.INFO)
+    root.setLevel(level)
+    fmt = logging.Formatter(
+        '%(asctime)s.%(msecs)03d [%(levelname)s] [%(name)s] %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    root.addHandler(sh)
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        fh = logging.FileHandler(LOG_FILE, encoding='utf-8')
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+    except OSError as e:
+        root.warning('無法建立日誌檔案 %s: %s', LOG_FILE, e)
+    root.propagate = False
+    root._dingtalkx_configured = True
 
 try:
     import qrcode
@@ -63,11 +94,13 @@ class LogBuffer:
 
     def add(self, account_id: str, text: str, level: str = 'INFO'):
         self.seq += 1
-        self.buckets.setdefault(account_id or '_system',
-                                deque(maxlen=self.MAX)).append({
+        bucket = account_id or '_system'
+        self.buckets.setdefault(bucket, deque(maxlen=self.MAX)).append({
             'seq': self.seq, 'time': time.strftime('%H:%M:%S'),
             'level': level, 'text': text,
         })
+        lv = getattr(logging, (level or 'INFO').upper(), logging.INFO)
+        log.log(lv, '[%s] %s', bucket, text)
 
     def get(self, account_id: str, since: int = 0) -> list:
         return [e for e in self.buckets.get(account_id, ())
@@ -79,8 +112,10 @@ class LogBuffer:
 
 class LoginFlow:
     """一条进行中的扫码登录."""
-    def __init__(self, manager: 'Manager'):
+    def __init__(self, manager: 'Manager', edition: str | None = None):
+        from .lwp.wire import resolve_edition
         self.mgr = manager
+        self.edition = resolve_edition(edition)
         self.state = 'pending'      # pending|scanned|success|failed|cancelled
         self.message = ''
         self.qr_b64 = ''
@@ -88,40 +123,96 @@ class LoginFlow:
         self.account_id = ''
         self._task: asyncio.Task | None = None
         self._stop = False
+        self._last_snap_state = ''
 
     def snapshot(self) -> dict:
         return {'account_id': self.account_id, 'state': self.state,
-                'message': self.message, 'qr': self.qr_b64}
+                'message': self.message, 'qr': self.qr_b64,
+                'edition': self.edition}
 
     async def run(self):
         """完整链: 随机 did → QR → 等扫 → 凭证 → 落账号目录."""
         import secrets
         from .lwp.client import LwpClient
         from .auth import (QrLoginFlow, _decode_token, _creds_from_any,
-                           qr_token_body, qr_login_body)
-        c = LwpClient()
+                           extract_lwpqr_events, parse_login_error,
+                           summarize_lwp_body, qr_token_body, qr_login_body)
+        c = LwpClient(edition=self.edition)
         self.did = ''.join(secrets.choice('0123456789abcdef') for _ in range(32))
         c.device_id = self.did
         tag = 'login:' + self.did[:8]
         hb = None
+        started = time.monotonic()
+        login_push_events: list[str] = []
+        login_confirmed = asyncio.Event()
+        login_cancelled_reason = ''
+        self.mgr.logs.add(
+            tag,
+            f'啟動掃碼登入流程 edition={self.edition} region={c.region} host={c.host} direct_ip={c.direct_ip or "(DNS)"} '
+            f'did={self.did} ticket_len={len(consts.DEVICE_TICKET)} '
+            f'fp_len={len(consts.DEVICE_FP)} mac={consts.DEVICE_MAC} '
+            f'history_uids={consts.HISTORY_UIDS}',
+        )
         try:
             info = await c.connect()
-            self.mgr.logs.add(self.account_id or tag, f'lws 握手 code={info.get("code")}')
+            self.mgr.logs.add(
+                self.account_id or tag,
+                f'lws 握手成功 region={info.get("region")} peer={info.get("peer")} '
+                f'dc={info.get("dc")!r} code={info.get("code")} sid={info.get("session_id", "")[:24]}',
+            )
             hb = asyncio.create_task(c.heartbeat_loop(42))
 
             def on_any(topic, body):
+                nonlocal login_cancelled_reason
                 from .auth import _match_lwpqr_event
-                if _match_lwpqr_event(body, 'scan') and self.state == 'pending':
-                    self.state, self.message = 'scanned', '已扫码, 请在手机上确认'
+                events = extract_lwpqr_events(body)
+                ev_names = [e.get('event') for e in events]
+                self.mgr.logs.add(
+                    self.account_id or tag,
+                    f'收到伺服器推送 topic={topic} body_len={len(body)} '
+                    f'lwpqr_events={ev_names} detail={events or summarize_lwp_body(body)}',
+                )
+                for ev in ev_names:
+                    if ev and ev not in login_push_events:
+                        login_push_events.append(ev)
+                if _match_lwpqr_event(body, 'scan'):
+                    if self.state == 'pending':
+                        self.state, self.message = 'scanned', '已扫码, 请在手机上确认'
+                        self.mgr.logs.add(self.account_id or tag, '狀態切換 pending -> scanned（已掃碼，等待手機確認）')
+                    else:
+                        self.mgr.logs.add(self.account_id or tag, f'再次收到 scan 事件，當前狀態={self.state}')
+                if _match_lwpqr_event(body, 'login'):
+                    self.mgr.logs.add(
+                        self.account_id or tag,
+                        f'偵測到 lwpqr login 確認事件！立即觸發 qrcodeLoginForLwp（當前狀態={self.state}）',
+                    )
+                    login_confirmed.set()
+                elif any(ev in ('cancel', 'refuse', 'reject') for ev in ev_names):
+                    login_cancelled_reason = f'手機端已取消登入 ({ev_names})'
+                    self.mgr.logs.add(self.account_id or tag, login_cancelled_reason, level='WARNING')
+                    login_confirmed.set()
             c.on_any_push = on_any
 
-            await c.request(consts.URI_REG_INIT, b"", profile='reg_init_short', timeout=12)
+            r_init = await c.request(consts.URI_REG_INIT, b"", profile='reg_init_short', timeout=12)
+            self.mgr.logs.add(
+                self.account_id or tag,
+                f'/reg/init 回應 status={r_init.status} body_len={len(r_init.body)} headers={r_init.headers}',
+            )
             r = await c.request(consts.URI_QR_GENERATE,
                                 qr_token_body(consts.DEVICE_TICKET),
                                 profile='login', timeout=15)
             token = _decode_token(r.body)
+            self.mgr.logs.add(
+                self.account_id or tag,
+                f'generateForLwpQrV2 回應 status={r.status} body_len={len(r.body)} token={token[:24]!r}',
+            )
             if not token.startswith('lwpqr_'):
                 self.state, self.message = 'failed', f'票据被拒: {r.body[:60]!r}'
+                self.mgr.logs.add(
+                    self.account_id or tag,
+                    f'QR 票據被拒 status={r.status} summary={summarize_lwp_body(r.body)}',
+                    level='ERROR',
+                )
                 return
             self.mgr.logs.add(self.account_id or tag, f'QR token {token[:20]}..')
 
@@ -130,6 +221,9 @@ class LoginFlow:
                 buf = io.BytesIO()
                 qrcode.make(url).save(buf)
                 self.qr_b64 = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
+                self.mgr.logs.add(self.account_id or tag, f'已產生 QR 圖片 b64_len={len(self.qr_b64)}')
+            else:
+                self.mgr.logs.add(self.account_id or tag, 'qrcode 套件未安裝，無法產生二維碼圖片', level='WARNING')
 
             flow = QrLoginFlow.__new__(QrLoginFlow)
             flow.client = c
@@ -141,34 +235,134 @@ class LoginFlow:
             flow.raw_credentials = b''
             body = qr_login_body(token, flow.device_ticket, flow.fingerprint,
                                  flow.mac, flow.history_uids)
+            self.mgr.logs.add(
+                self.account_id or tag,
+                f'等待手機掃碼並確認（監聽 lwpqr login 推送，最長 300 秒）req_body_len={len(body)}',
+            )
 
-            for i in range(90):   # 12 分钟
+            # 等待手機點確認推送（避免在確認前提前呼叫 qrcodeLoginForLwp 消耗一次性 QR token）
+            deadline = time.monotonic() + 300
+            while not login_confirmed.is_set():
                 if self._stop:
                     self.state = 'cancelled'
+                    self.mgr.logs.add(self.account_id or tag, '等待手機確認期間收到停止信號，取消登入')
                     return
-                await asyncio.sleep(8)
+                if c._reader_task and c._reader_task.done():
+                    reader_err = None
+                    if not c._reader_task.cancelled():
+                        try:
+                            reader_err = c._reader_task.exception()
+                        except Exception:
+                            pass
+                    self.state = 'failed'
+                    self.message = f'長連線已中斷: {reader_err or "連線關閉"}'
+                    self.mgr.logs.add(
+                        self.account_id or tag,
+                        f'等待確認期間 LWP _read_loop 已中斷 reader_err={reader_err!r}',
+                        level='ERROR',
+                    )
+                    return
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    self.state, self.message = 'failed', '二维码已超时，请重新获取'
+                    self.mgr.logs.add(
+                        self.account_id or tag,
+                        f'等待手機確認逾時 (300s) state={self.state} push_events={login_push_events}',
+                        level='WARNING',
+                    )
+                    return
                 try:
-                    r2 = await c.request(consts.URI_QR_LOGIN_CONFIRM, body,
-                                         profile='login', timeout=10)
-                except Exception:
+                    await asyncio.wait_for(login_confirmed.wait(), timeout=min(1.0, remain))
+                except asyncio.TimeoutError:
                     continue
-                if r2.status == 200 and len(r2.body) > 1000:
-                    raw = r2.body
-                    if raw[:2] == b'\x1f\x8b':
-                        import zlib
-                        raw = zlib.decompressobj(31).decompress(raw)
-                    creds = _creds_from_any(raw)
-                    if creds is None:
-                        continue
+
+            if login_cancelled_reason:
+                self.state, self.message = 'failed', login_cancelled_reason
+                return
+
+            elapsed = round(time.monotonic() - started, 1)
+            self.mgr.logs.add(
+                self.account_id or tag,
+                f'發送 qrcodeLoginForLwp elapsed={elapsed}s state={self.state} push_events={login_push_events}',
+            )
+            r2 = await c.request(consts.URI_QR_LOGIN_CONFIRM, body,
+                                 profile='login', timeout=15)
+            self.mgr.logs.add(
+                self.account_id or tag,
+                f'qrcodeLoginForLwp 回應 status={r2.status} body_len={len(r2.body)} headers={r2.headers}',
+            )
+            raw = r2.body
+            if raw[:2] == b'\x1f\x8b':
+                import zlib
+                orig_len = len(raw)
+                raw = zlib.decompressobj(31).decompress(raw)
+                self.mgr.logs.add(
+                    self.account_id or tag,
+                    f'qrcodeLoginForLwp body gzip 解壓 {orig_len}B -> {len(raw)}B',
+                )
+            if r2.status == 200:
+                creds = _creds_from_any(raw)
+                if creds is not None:
                     uid = str(creds.uid or '')
-                    accounts.save_creds(uid, raw, self.did)
+                    self.mgr.logs.add(
+                        self.account_id or tag,
+                        f'憑證解包成功 uid={uid!r} nick={creds.nick!r} '
+                        f'has_token={bool(creds.access_token)} token_len={len(creds.access_token)} '
+                        f'expired_time={creds.expired_time}',
+                    )
+                    accounts.save_creds(uid, raw, self.did, edition=self.edition)
+                    meta_ok = accounts.read_meta(uid) is not None
+                    self.mgr.logs.add(
+                        uid,
+                        f'save_creds 完成 uid={uid} edition={self.edition} dir_exists={accounts.exists(uid)} meta_ok={meta_ok}',
+                        level='INFO' if meta_ok else 'ERROR',
+                    )
                     self.account_id = uid
                     self.state, self.message = 'success', f'登录成功: {creds.nick}'
                     self.mgr.logs.add(uid, f'登录成功 uid={uid} nick={creds.nick}')
                     return
+
+            err_info = parse_login_error(raw)
+            summary = summarize_lwp_body(raw)
+            if err_info:
+                code = err_info.get('code') or str(r2.status)
+                msg = err_info.get('message') or '登录被服务端拒绝'
+                url_tip = err_info.get('url') or ''
+                self.mgr.logs.add(
+                    self.account_id or tag,
+                    f'qrcodeLoginForLwp 被服務端拒絕 kind={err_info.get("kind")} '
+                    f'status={r2.status} code={code} action_type={err_info.get("action_type")} '
+                    f'message={msg!r} url={url_tip!r} full_summary={summary}',
+                    level='ERROR',
+                )
+                self.state = 'failed'
+                self.message = f'[{code}] {msg}' + (f'\n{url_tip}' if url_tip else '')
+            else:
+                self.mgr.logs.add(
+                    self.account_id or tag,
+                    f'qrcodeLoginForLwp 未取得憑證 status={r2.status} len={len(raw)} full_summary={summary}',
+                    level='ERROR',
+                )
+                self.state = 'failed'
+                self.message = f'登录失败 (status={r2.status}, len={len(raw)})，请查看日志'
+            return
+        except asyncio.CancelledError:
+            self.mgr.logs.add(self.account_id or tag, f'掃碼登入任務被取消 state={self.state}')
+            raise
         except Exception as e:
             self.state, self.message = 'failed', f'{type(e).__name__}: {e}'
+            log.exception('[%s] 掃碼登入流程發生未預期異常', self.account_id or tag)
+            self.mgr.logs.add(
+                self.account_id or tag,
+                f'掃碼登入失敗: {type(e).__name__}: {e}',
+                level='ERROR',
+            )
         finally:
+            self.mgr.logs.add(
+                self.account_id or tag,
+                f'掃碼登入流程結束並清理連線 state={self.state} message={self.message!r} '
+                f'account_id={self.account_id!r} stop={self._stop}',
+            )
             if hb:
                 hb.cancel()
             try:
@@ -199,7 +393,11 @@ class Manager:
         return account_id
 
     def meta(self) -> dict:
+        from .lwp.wire import resolve_edition
         return {'name': 'DingAgentX', 'version': '0.2.0', 'platform': 'dingtalk',
+                'default_edition': resolve_edition(),
+                'editions': [{'id': k, 'label': v['label'], 'short_label': v['short_label'], 'region': v['region']}
+                             for k, v in consts.EDITIONS.items()],
                 'backends': [{'id': k, 'label': v['label'],
                               'installed': (not v['binary']) or bool(__import__('shutil').which(v['binary']))}
                              for k, v in BACKENDS.items()],
@@ -221,6 +419,8 @@ class Manager:
         settings = accounts.get_settings(uid)
         return {'id': uid,
                 'name': a.get('nick') or prof.get('name') or uid,
+                'edition': accounts.effective_edition(uid),
+                'edition_saved': bool(a.get('edition')),
                 'state': state, 'error': error,
                 'company': prof.get('org_name') or '',
                 'avatar': f'/api/accounts/{uid}/avatars/user/{uid}' if prof.get('avatar_media') else '',
@@ -247,6 +447,8 @@ class Manager:
                 'name': meta.get('nick') or prof.get('name') or account_id,
                 'uid': meta.get('uid'), 'nick': meta.get('nick'),
                 'did': meta.get('did'),
+                'edition': accounts.effective_edition(account_id),
+                'edition_saved': bool(meta.get('edition')),
                 'avatar': f'/api/accounts/{account_id}/avatars/user/{account_id}' if prof.get('avatar_media') else '',
                 'company': prof.get('org_name') or '',
                 'mobile': prof.get('mobile') or '',
@@ -261,10 +463,12 @@ class Manager:
         token = accounts.token_of(account_id)
         did = accounts.did_of(account_id) or meta.get('did')
         prof = meta.get('profile') or {}
+        edition = accounts.effective_edition(account_id)
         lis = DingListener(token=token, did=did, uid=account_id,
                            nick=meta.get('nick') or prof.get('name') or account_id,
                            state_file=os.path.join(accounts.BASE, account_id, 'rules.json'),
-                           cfg=accounts.get_settings(account_id), agent=True)
+                           cfg=accounts.get_settings(account_id), agent=True,
+                           edition=edition)
         lis.log_fn = lambda text, _id=account_id: self.logs.add(_id, text)
         return lis
 
@@ -310,27 +514,50 @@ class Manager:
                 pass
 
     # ---------- 登录 ----------
-    async def add_by_qr(self) -> dict:
-        flow = LoginFlow(self)
+    async def add_by_qr(self, edition: str | None = None) -> dict:
+        from .lwp.wire import normalize_edition
+        ed = normalize_edition(edition, strict=True) if edition else None
+        flow = LoginFlow(self, edition=ed)
         flow._task = asyncio.get_running_loop().create_task(flow.run())
         key = f'pending_{int(time.time()*1000)}'
         self.logins[key] = flow
-        return {'account_id': key, 'state': flow.state}
+        log.info('API 發起新增帳號掃碼 key=%s edition=%s active_logins=%d',
+                 key, flow.edition, len(self.logins))
+        return {'account_id': key, 'state': flow.state, 'edition': flow.edition}
+
+    def set_edition(self, account_id: str, edition: str) -> dict:
+        aid = self.require(account_id)
+        ed = accounts.set_edition(aid, edition)
+        lis = self.listeners.get(aid)
+        running = bool(lis and lis.running)
+        self.logs.add(aid, f'已將帳號版本設為 edition={ed}' + ('（請重啟帳號生效）' if running else ''))
+        return {'id': aid, 'edition': ed, 'needs_restart': running}
 
     def login_snapshot(self, key: str) -> dict:
         flow = self.logins.get(key)
         if flow is None:
+            log.warning('API 查詢登入狀態失敗：找不到 key=%r (active=%s)', key, list(self.logins.keys()))
             raise NotFound('登录流程不存在')
         snap = flow.snapshot()
+        state_sig = f'{snap["state"]}|{bool(snap["qr"])}|{snap["message"]}'
+        if state_sig != flow._last_snap_state:
+            flow._last_snap_state = state_sig
+            log.info('API 登入狀態變更 key=%s state=%s has_qr=%s account_id=%r message=%r',
+                     key, snap['state'], bool(snap['qr']), snap['account_id'], snap['message'])
         if flow.state == 'success' and flow.account_id:
             # 转正: 账号目录已建, 摘掉 pending
             self.logins.pop(key, None)
+            log.info('API 登入流程轉正完成 key=%s -> account_id=%s accounts_count=%d',
+                     key, flow.account_id, len(accounts.list_all()))
         return snap
 
     def cancel_login(self, key: str):
         flow = self.logins.pop(key, None)
         if flow:
+            log.info('API 取消掃碼登入 key=%s prev_state=%s', key, flow.state)
             flow.cancel()
+        else:
+            log.debug('API 取消掃碼登入（已不存在）key=%s', key)
 
     # ---------- 消息 ----------
     def _thread_title(self, account_id: str, chat: str) -> str:
@@ -666,8 +893,8 @@ def _err(e: Exception, status=404):
 
 
 def create_app(manager: Manager | None = None) -> web.Application:
+    _setup_logging()
     mgr = manager or Manager()
-    loop = asyncio.get_event_loop()
 
     async def on_start(app):
         await mgr.autostart_all()
@@ -688,10 +915,35 @@ def create_app(manager: Manager | None = None) -> web.Application:
         return _json(mgr.list())
 
     async def h_account_add(req):
-        return _json(await mgr.add_by_qr())
+        edition = req.query.get('edition') or None
+        if not edition and req.can_read_body:
+            try:
+                raw_body = await req.text()
+                if raw_body.strip():
+                    data = json.loads(raw_body)
+                    if isinstance(data, dict) and data.get('edition'):
+                        edition = str(data['edition'])
+            except (ValueError, TypeError):
+                return _json({'error': '請求格式錯誤'}, status=400)
+        try:
+            return _json(await mgr.add_by_qr(edition=edition))
+        except ValueError as e:
+            return _json({'error': str(e)}, status=400)
+
+    async def h_edition_put(req):
+        try:
+            body = await req.json()
+            return _json(mgr.set_edition(req.match_info['id'], str(body.get('edition') or '')))
+        except NotFound as e:
+            return _err(e, 404)
+        except (ValueError, TypeError) as e:
+            return _json({'error': str(e)}, status=400)
 
     async def h_login_status(req):
-        return _json(mgr.login_snapshot(req.match_info['id']))
+        try:
+            return _json(mgr.login_snapshot(req.match_info['id']))
+        except NotFound as e:
+            return _err(e, 404)
 
     async def h_login_cancel(req):
         mgr.cancel_login(req.match_info['id'])
@@ -900,6 +1152,7 @@ def create_app(manager: Manager | None = None) -> web.Application:
     r.add_post('/api/accounts/{id}/profile/refresh', h_profile_refresh)
     r.add_get('/api/accounts/{id}/settings', h_settings_get)
     r.add_put('/api/accounts/{id}/settings', h_settings_put)
+    r.add_put('/api/accounts/{id}/edition', h_edition_put)
     r.add_get('/api/accounts/{id}/logs', h_logs)
     r.add_get('/api/accounts/{id}/chats', h_chats)
     r.add_get('/api/accounts/{id}/chats/{chat}/messages', h_messages)
@@ -933,8 +1186,44 @@ def create_app(manager: Manager | None = None) -> web.Application:
     return app
 
 
-def run_console(port: int = 8770):
+def run_console(port: int = 8770, edition: str | None = None,
+                region: str | None = None,
+                lws_host: str | None = None, lws_ip: str | None = None,
+                global_edition: str | None = None, glo_unit: str | None = None,
+                locale: str | None = None, tz: str | None = None,
+                channel: str | None = None, app_key: str | None = None,
+                ua: str | None = None):
+    env_map = {
+        'DINGTALKX_EDITION': edition,
+        'DINGTALKX_LWS_REGION': region,
+        'DINGTALKX_LWS_HOST': lws_host,
+        'DINGTALKX_LWS_DIRECT_IP': lws_ip,
+        'DINGTALKX_GLOBAL_EDITION': global_edition,
+        'DINGTALKX_CLIENT_GLO_UNIT': glo_unit,
+        'DINGTALKX_LOCALE': locale,
+        'DINGTALKX_TZ': tz,
+        'DINGTALKX_CHANNEL': channel,
+        'DINGTALKX_APP_KEY': app_key,
+        'DINGTALKX_UA': ua,
+    }
+    for k, v in env_map.items():
+        if v is not None:
+            os.environ[k] = v
+    _setup_logging()
+    from .lwp.client import resolve_lws_endpoint
+    from .lwp.wire import resolve_client_profile
+    reg, host, ip = resolve_lws_endpoint()
+    prof = resolve_client_profile()
     print(f'DingAgentX console: http://127.0.0.1:{port}', flush=True)
+    print(f'DingAgentX log file: {LOG_FILE}', flush=True)
+    print(f'DingAgentX edition: {prof["edition"]} (Web 掃碼時可隨時切換中國版/國際版)', flush=True)
+    print(f'DingAgentX LWS node: region={reg} host={host} direct_ip={ip or "(DNS)"}', flush=True)
+    print(
+        f'DingAgentX client headers: dt-global-edition={prof["dt-global-edition"]!r} '
+        f'client-glo-unit={prof["client-glo-unit"]!r} app-key={prof["app-key"]} '
+        f'tz={prof["tz"]} ua={prof["ua"]}',
+        flush=True,
+    )
     web.run_app(create_app(), host='127.0.0.1', port=port, print=None)
 
 
@@ -942,4 +1231,38 @@ if __name__ == '__main__':
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8770)
-    run_console(ap.parse_args().port)
+    ap.add_argument('--edition', choices=sorted(consts.EDITIONS.keys()), default=None,
+                    help='預設釘釘版本: cn(中國版) / global(國際版，自動套用 SG 節點、SGUNIT 與海外 UA)')
+    ap.add_argument('--region', choices=sorted(consts.LWS_REGIONS.keys()), default=None,
+                    help='覆寫 LWS 節點區域: auto/dns, sg(新加坡), us(美國), cn(中國杭州直連)')
+    ap.add_argument('--lws-host', default=None, help='覆寫 LWS 主機域名')
+    ap.add_argument('--lws-ip', default=None, help='覆寫 LWS 直連 IP（留空字串走 DNS）')
+    ap.add_argument('--global-edition', default=None,
+                    help='帶入 dt-global-edition 標頭值（僅除錯用，非海外版開關）')
+    ap.add_argument('--glo-unit', default=None,
+                    help='覆寫 client-glo-unit 標頭值（例如 SGUNIT）')
+    ap.add_argument('--locale', default=None,
+                    help='覆寫 UA 語系（預設 cn=zh_CN / global=en_US）')
+    ap.add_argument('--tz', default=None,
+                    help='覆寫 tz 標頭（預設 cn=Asia/Shanghai / global=Asia/Singapore）')
+    ap.add_argument('--channel', default=None,
+                    help='覆寫 UA 中的 Channel 編號（預設 201200）')
+    ap.add_argument('--app-key', default=None,
+                    help='覆寫 LWP app-key 標頭')
+    ap.add_argument('--ua', default=None,
+                    help='完整覆寫 LWP ua 標頭')
+    args = ap.parse_args()
+    run_console(
+        args.port,
+        edition=args.edition,
+        region=args.region,
+        lws_host=args.lws_host,
+        lws_ip=args.lws_ip,
+        global_edition=args.global_edition,
+        glo_unit=args.glo_unit,
+        locale=args.locale,
+        tz=args.tz,
+        channel=args.channel,
+        app_key=args.app_key,
+        ua=args.ua,
+    )

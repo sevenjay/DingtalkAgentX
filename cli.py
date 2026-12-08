@@ -115,21 +115,36 @@ async def cmd_api(uri: str, body_text: str):
 
 
 async def main():
-    if len(sys.argv) < 2:
+    argv = list(sys.argv[1:])
+    # 支援 --edition cn|global 單一選項（可放在子命令前或後）
+    cleaned: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--edition" and i + 1 < len(argv):
+            os.environ["DINGTALKX_EDITION"] = argv[i + 1]
+            i += 2
+            continue
+        if argv[i].startswith("--edition="):
+            os.environ["DINGTALKX_EDITION"] = argv[i].split("=", 1)[1]
+            i += 1
+            continue
+        cleaned.append(argv[i])
+        i += 1
+    if not cleaned:
         print(__doc__)
         print("已登记接口", len(RPC_URIS))
         return
-    cmd = sys.argv[1]
+    cmd = cleaned[0]
     if cmd == "qr":
         await cmd_qr()
     elif cmd == "listen":
         await cmd_listen()
-    elif cmd == "send" and len(sys.argv) >= 4:
-        await cmd_send(sys.argv[2], " ".join(sys.argv[3:]))
+    elif cmd == "send" and len(cleaned) >= 3:
+        await cmd_send(cleaned[1], " ".join(cleaned[2:]))
     elif cmd == "search":
-        await cmd_search(sys.argv[2] if len(sys.argv) > 2 else consts.ORG_ID)
-    elif cmd == "api" and len(sys.argv) >= 3:
-        await cmd_api(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+        await cmd_search(cleaned[1] if len(cleaned) > 1 else consts.ORG_ID)
+    elif cmd == "api" and len(cleaned) >= 2:
+        await cmd_api(cleaned[1], cleaned[2] if len(cleaned) > 2 else "")
     else:
         print(__doc__)
 
